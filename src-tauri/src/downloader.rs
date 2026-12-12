@@ -138,7 +138,13 @@ pub fn find_ytdlp_binary() -> Result<PathBuf, AppError> {
 
     // 2. Check standard Python Scripts directories
     if let Some(local_data) = dirs::data_local_dir() {
-        let py_dirs = ["Python314", "Python313", "Python312", "Python311", "Python310"];
+        let py_dirs = [
+            "Python314",
+            "Python313",
+            "Python312",
+            "Python311",
+            "Python310",
+        ];
         for py in py_dirs {
             let py_bin = local_data
                 .join("Programs")
@@ -347,7 +353,9 @@ pub fn probe_media_url(url: &str) -> Result<MediaMetadataResponse, AppError> {
 
         // Always offer Audio Only (MP3 / M4A)
         formats.push(MediaFormatOption {
-            format_id: "bestaudio[acodec^=mp4a]/bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio/best".to_string(),
+            format_id:
+                "bestaudio[acodec^=mp4a]/bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio/best"
+                    .to_string(),
             label: "Audio Only (M4A/MP3)".to_string(),
             resolution: "Audio".to_string(),
             ext: "m4a".to_string(),
@@ -385,7 +393,8 @@ pub fn probe_media_url(url: &str) -> Result<MediaMetadataResponse, AppError> {
 
     if formats.is_empty() {
         formats.push(MediaFormatOption {
-            format_id: "bestvideo[vcodec^=avc]+bestaudio[acodec^=mp4a]/best[ext=mp4]/best".to_string(),
+            format_id: "bestvideo[vcodec^=avc]+bestaudio[acodec^=mp4a]/best[ext=mp4]/best"
+                .to_string(),
             label: "Best Quality (Video + Audio)".to_string(),
             resolution: "Best Available".to_string(),
             ext: "mp4".to_string(),
@@ -445,9 +454,9 @@ pub async fn start_media_download(
         out_dir.to_string_lossy().replace('\\', "/")
     );
 
-    let chosen_format = req
-        .format_id
-        .unwrap_or_else(|| "bestvideo[vcodec^=avc]+bestaudio[acodec^=mp4a]/best[ext=mp4]/best".to_string());
+    let chosen_format = req.format_id.unwrap_or_else(|| {
+        "bestvideo[vcodec^=avc]+bestaudio[acodec^=mp4a]/best[ext=mp4]/best".to_string()
+    });
 
     let mut cmd = tokio::process::Command::new(&bin_path);
     cmd.args([
@@ -583,7 +592,11 @@ pub async fn start_media_download(
             || name.contains(".f2")
             || name.contains(".f3")
             || name.contains(".f4");
-        let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_lowercase();
         if !is_stream_fragment && ext == "mp4" {
             0
         } else if !is_stream_fragment && (ext == "mkv" || ext == "webm") {
@@ -617,7 +630,9 @@ pub async fn start_media_download(
                 n.ends_with(".m4a") || n.ends_with(".opus") || n.ends_with(".mp3")
             });
 
-            if let (Some(video_p), Some(audio_p), Some(ffmpeg_bin)) = (v_frag, a_frag, find_ffmpeg_binary()) {
+            if let (Some(video_p), Some(audio_p), Some(ffmpeg_bin)) =
+                (v_frag, a_frag, find_ffmpeg_binary())
+            {
                 let out_merged = out_dir.join(format!("media_{token}.mp4"));
                 let mut mux_cmd = std::process::Command::new(ffmpeg_bin);
                 mux_cmd.args([
@@ -864,7 +879,9 @@ pub fn open_media_file_folder(file_path: &str) -> Result<(), AppError> {
 
     #[cfg(not(windows))]
     {
-        let _ = std::process::Command::new("xdg-open").arg(target_dir).spawn();
+        let _ = std::process::Command::new("xdg-open")
+            .arg(target_dir)
+            .spawn();
     }
 
     Ok(())
@@ -923,9 +940,13 @@ mod tests {
     #[test]
     fn test_downloader_engine_check() {
         let status = check_downloader_engine_status();
-        // Since yt-dlp was verified on the system earlier, it should report availability
-        assert!(status.is_available);
-        assert!(status.engine_path.is_some());
+        // Verify invariants regardless of whether yt-dlp is installed on the host/CI runner
+        if status.is_available {
+            assert!(status.engine_path.is_some());
+        } else {
+            assert!(status.engine_path.is_none());
+            assert!(status.version.is_none());
+        }
     }
 
     #[test]

@@ -155,7 +155,7 @@ fn get_browser_cache_paths() -> Vec<PathBuf> {
 }
 
 fn scan_folder_stats(path: &Path, max_depth: usize) -> (usize, u64) {
-    if max_depth == 0 || !path.exists() {
+    if max_depth == 0 || !path.exists() || crate::win_fs::is_reparse_point(path) {
         return (0, 0);
     }
     let mut count = 0;
@@ -164,7 +164,10 @@ fn scan_folder_stats(path: &Path, max_depth: usize) -> (usize, u64) {
     if let Ok(entries) = fs::read_dir(path) {
         for entry in entries.flatten() {
             let p = entry.path();
-            if let Ok(meta) = p.metadata() {
+            if crate::win_fs::is_reparse_point(&p) {
+                continue;
+            }
+            if let Ok(meta) = fs::symlink_metadata(&p) {
                 if meta.is_file() {
                     count += 1;
                     bytes += meta.len();
@@ -182,7 +185,7 @@ fn scan_folder_stats(path: &Path, max_depth: usize) -> (usize, u64) {
 
 #[allow(clippy::permissions_set_readonly_false)]
 fn clean_folder(path: &Path) -> (usize, u64) {
-    if !path.exists() {
+    if !path.exists() || crate::win_fs::is_reparse_point(path) {
         return (0, 0);
     }
     let mut count = 0;
@@ -191,7 +194,10 @@ fn clean_folder(path: &Path) -> (usize, u64) {
     if let Ok(entries) = fs::read_dir(path) {
         for entry in entries.flatten() {
             let p = entry.path();
-            if let Ok(meta) = p.metadata() {
+            if crate::win_fs::is_reparse_point(&p) {
+                continue;
+            }
+            if let Ok(meta) = fs::symlink_metadata(&p) {
                 if meta.is_file() {
                     let size = meta.len();
                     let mut perms = meta.permissions();

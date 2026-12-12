@@ -107,7 +107,10 @@ fn main() {
         .manage(database)
         .manage(config_state)
         .setup(move |app| {
-            tracing::info!("Initializing ARIS Guard tray and runtime");
+            tracing::info!(
+                "Initializing ARIS Guard tray and runtime (elevated={})",
+                win_elevate::is_process_elevated()
+            );
             tray::create_tray(app.handle())?;
 
             if start_with_windows {
@@ -142,6 +145,10 @@ fn main() {
                     let _ = window.hide();
                 }
             }
+
+            watcher::spawn_download_watcher(app.handle().clone());
+            scheduler::spawn_maintenance_scheduler(app.handle().clone());
+
             Ok(())
         })
         .on_window_event(|window, event| {

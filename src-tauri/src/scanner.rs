@@ -7,6 +7,9 @@ use uuid::Uuid;
 use crate::db::Database;
 use crate::errors::AppError;
 use crate::scan_archive::{self, ArchiveEntryItem};
+use crate::scan_clamav;
+use crate::scan_defender::{self, DefenderVerdict};
+use crate::scan_hash;
 use crate::scan_static;
 use crate::win_trust;
 
@@ -344,6 +347,51 @@ fn analyze_heuristics(
     (verdict, score, reasons, engines, Some(deep))
 }
 
+fn apply_external_engines(
+    path: &Path,
+    verdict: &mut String,
+    score: &mut i32,
+    reasons: &mut Vec<String>,
+    engines: &mut Vec<String>,
+    deep_analysis: &mut Option<DeepAnalysisInfo>,
+) {
+    #[cfg(test)]
+    {
+        let _ = (path, verdict, score, reasons, engines, deep_analysis);
+    }
+
+    #[cfg(not(test))]
+    {
+        match scan_defender::scan_file_with_defender(path) {
+            DefenderVerdict::Clean => {
+                engines.push("Windows Defender".to_string());
+            }
+            DefenderVerdict::ThreatDetected(detail) => {
+                engines.push("Windows Defender".to_string());
+                reasons.push(format!("Microsoft Defender: {detail}"));
+                *score = (*score).max(95);
+                *verdict = "malicious".to_string();
+                if let Some(ref mut deep) = deep_analysis {
+                    deep.safety_verdict = "Danger - High Risk (Do Not Run)".to_string();
+                }
+            }
+            DefenderVerdict::Unavailable(_) => {}
+        }
+
+        if let Some(clam_res) = scan_clamav::scan_file_with_clamav(path) {
+            engines.push("ClamAV".to_string());
+            if let Err(detail) = clam_res {
+                reasons.push(format!("ClamAV: {detail}"));
+                *score = (*score).max(95);
+                *verdict = "malicious".to_string();
+                if let Some(ref mut deep) = deep_analysis {
+                    deep.safety_verdict = "Danger - High Risk (Do Not Run)".to_string();
+                }
+            }
+        }
+    }
+}
+
 pub fn scan_file_path(path_str: &str, db: &Database) -> Result<ScanResultItem, AppError> {
     let path = Path::new(path_str);
     if !path.exists() {
@@ -359,7 +407,7 @@ pub fn scan_file_path(path_str: &str, db: &Database) -> Result<ScanResultItem, A
     let meta = fs::metadata(path)?;
     let size_bytes = meta.len();
 
-    // Read up to 16 MB for hash and deep heuristics
+    // Read up to 16 MB for deep heuristics
     let bytes_to_read = (size_bytes.min(16 * 1024 * 1024)) as usize;
     let mut data = Vec::with_capacity(bytes_to_read.min(1024 * 1024));
     if let Ok(mut f) = fs::File::open(path) {
@@ -367,9 +415,28 @@ pub fn scan_file_path(path_str: &str, db: &Database) -> Result<ScanResultItem, A
         let _ = f.by_ref().take(bytes_to_read as u64).read_to_end(&mut data);
     }
 
-    let hash = compute_sha256(&data);
-    let (verdict, score, reasons, engines, deep_analysis) =
+    let hash = scan_hash::compute_file_sha256(path).unwrap_or_else(|_| compute_sha256(&data));
+    let (mut verdict, mut score, mut reasons, mut engines, mut deep_analysis) =
         analyze_heuristics(&file_name, &data, path_str);
+
+    if let Some((cached_verdict, cached_source)) = scan_hash::lookup_cached_verdict(db, &hash) {
+        if cached_verdict == "malicious" && verdict != "malicious" {
+            score = score.max(90);
+            verdict = "malicious".to_string();
+            reasons.push(format!("Known malicious SHA-256 hash ({cached_source})"));
+        }
+    }
+
+    apply_external_engines(
+        path,
+        &mut verdict,
+        &mut score,
+        &mut reasons,
+        &mut engines,
+        &mut deep_analysis,
+    );
+
+    let _ = scan_hash::cache_verdict(db, &hash, &verdict, "local_pipeline");
 
     let item = ScanResultItem {
         id: Uuid::new_v4().to_string(),

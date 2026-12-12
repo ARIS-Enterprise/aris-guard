@@ -110,9 +110,9 @@ export default function Dashboard() {
   const isProtectionActive = settings?.scan_on_download ?? true;
   const score = metrics?.health_score ?? 94;
   const statusLabel = metrics?.health_status ?? "Good";
-  const recoverable = metrics?.recoverable_formatted ?? "1.4 GB";
-  const startupCount = metrics?.startup_apps_enabled ?? 4;
-  const heavyCount = metrics?.startup_heavy_count ?? 2;
+  const recoverable = metrics?.recoverable_formatted ?? "Scanning...";
+  const startupCount = metrics?.startup_apps_enabled ?? 0;
+  const heavyCount = metrics?.startup_heavy_count ?? 0;
 
   return (
     <div className="space-y-6">
@@ -327,7 +327,9 @@ export default function Dashboard() {
             value={
               perfMetrics
                 ? `${perfMetrics.ram_used_percent.toFixed(0)}% RAM in use`
-                : "24.6 MB agent idle"
+                : metrics
+                  ? `${metrics.memory_working_set_mb.toFixed(1)} MB agent idle`
+                  : "Measuring..."
             }
             subtext={
               perfMetrics

@@ -25,6 +25,7 @@ pub struct QuarantineItem {
 }
 
 const XOR_OBFUSCATION_KEY: u8 = 0x5A;
+const VAULT_V2_MAGIC: &[u8; 8] = b"ARISV2\0\0";
 
 pub fn quarantine_dir() -> PathBuf {
     dirs::data_local_dir()
@@ -34,6 +35,150 @@ pub fn quarantine_dir() -> PathBuf {
 
 fn xor_transform(data: &[u8]) -> Vec<u8> {
     data.iter().map(|b| b ^ XOR_OBFUSCATION_KEY).collect()
+}
+
+#[cfg(windows)]
+mod dpapi {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct CryptoApiBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CryptProtectData(
+            p_data_in: *const CryptoApiBlob,
+            sz_data_descr: *const u16,
+            p_optional_entropy: *const CryptoApiBlob,
+            pv_reserved: *mut c_void,
+            p_prompt_struct: *mut c_void,
+            dw_flags: u32,
+            p_data_out: *mut CryptoApiBlob,
+        ) -> i32;
+
+        fn CryptUnprotectData(
+            p_data_in: *const CryptoApiBlob,
+            ppsz_data_descr: *mut *mut u16,
+            p_optional_entropy: *const CryptoApiBlob,
+            pv_reserved: *mut c_void,
+            p_prompt_struct: *mut c_void,
+            dw_flags: u32,
+            p_data_out: *mut CryptoApiBlob,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+    }
+
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+
+    pub fn protect(plain: &[u8]) -> Result<Vec<u8>, String> {
+        let mut input_copy = plain.to_vec();
+        let in_blob = CryptoApiBlob {
+            cb_data: input_copy.len() as u32,
+            pb_data: input_copy.as_mut_ptr(),
+        };
+        let mut out_blob = CryptoApiBlob {
+            cb_data: 0,
+            pb_data: std::ptr::null_mut(),
+        };
+
+        let ok = unsafe {
+            CryptProtectData(
+                &in_blob,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out_blob,
+            )
+        };
+        if ok == 0 || out_blob.pb_data.is_null() {
+            return Err("CryptProtectData failed".to_string());
+        }
+
+        let slice =
+            unsafe { std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize) };
+        let result = slice.to_vec();
+        unsafe {
+            let _ = LocalFree(out_blob.pb_data as *mut c_void);
+        }
+        Ok(result)
+    }
+
+    pub fn unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
+        let mut cipher_copy = cipher.to_vec();
+        let in_blob = CryptoApiBlob {
+            cb_data: cipher_copy.len() as u32,
+            pb_data: cipher_copy.as_mut_ptr(),
+        };
+        let mut out_blob = CryptoApiBlob {
+            cb_data: 0,
+            pb_data: std::ptr::null_mut(),
+        };
+
+        let ok = unsafe {
+            CryptUnprotectData(
+                &in_blob,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out_blob,
+            )
+        };
+        if ok == 0 || out_blob.pb_data.is_null() {
+            return Err("CryptUnprotectData failed".to_string());
+        }
+
+        let slice =
+            unsafe { std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize) };
+        let result = slice.to_vec();
+        unsafe {
+            let _ = LocalFree(out_blob.pb_data as *mut c_void);
+        }
+        Ok(result)
+    }
+}
+
+fn encrypt_vault_payload(plain: &[u8]) -> Vec<u8> {
+    #[cfg(windows)]
+    {
+        if let Ok(protected) = dpapi::protect(plain) {
+            let mut out = Vec::with_capacity(VAULT_V2_MAGIC.len() + protected.len());
+            out.extend_from_slice(VAULT_V2_MAGIC);
+            out.extend_from_slice(&protected);
+            return out;
+        }
+    }
+    xor_transform(plain)
+}
+
+fn decrypt_vault_payload(stored: &[u8]) -> Result<Vec<u8>, AppError> {
+    if stored.starts_with(VAULT_V2_MAGIC) {
+        #[cfg(windows)]
+        {
+            let cipher = &stored[VAULT_V2_MAGIC.len()..];
+            return dpapi::unprotect(cipher).map_err(|e| {
+                AppError::Internal(format!("Failed to decrypt DPAPI quarantine vault: {e}"))
+            });
+        }
+        #[cfg(not(windows))]
+        {
+            return Err(AppError::Internal(
+                "DPAPI quarantine vault cannot be decrypted on non-Windows host".to_string(),
+            ));
+        }
+    }
+    // Legacy v1 XOR vault fallback
+    Ok(xor_transform(stored))
 }
 
 fn compute_sha256(bytes: &[u8]) -> String {
@@ -71,8 +216,8 @@ pub fn quarantine_file(
     fs::create_dir_all(&vault_folder)?;
 
     let vault_file_path = vault_folder.join(&stored_name);
-    let obfuscated = xor_transform(&raw_bytes);
-    fs::write(&vault_file_path, obfuscated)?;
+    let encrypted_payload = encrypt_vault_payload(&raw_bytes);
+    fs::write(&vault_file_path, encrypted_payload)?;
 
     // Safely remove the active file from disk to prevent execution
     if let Ok(meta) = original_path.metadata() {
@@ -221,7 +366,7 @@ pub fn restore_quarantined_item(id: &str, db: &Database) -> Result<String, AppEr
     }
 
     let encrypted = fs::read(&vault_file)?;
-    let decrypted = xor_transform(&encrypted);
+    let decrypted = decrypt_vault_payload(&encrypted)?;
 
     let original_path = Path::new(&original_path_str);
     let target_dest = if let Some(parent) = original_path.parent() {
@@ -378,5 +523,13 @@ mod tests {
         assert!(del_res.contains("purged"));
         let list2 = list_quarantined_items(&db).expect("list after delete");
         assert!(!list2.iter().any(|i| i.id == q_item2.id));
+    }
+
+    #[test]
+    fn test_legacy_xor_decrypt_fallback() {
+        let original = b"legacy xor payload";
+        let legacy = xor_transform(original);
+        let restored = decrypt_vault_payload(&legacy).expect("legacy decrypt");
+        assert_eq!(restored, original);
     }
 }
