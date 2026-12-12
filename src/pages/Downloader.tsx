@@ -29,6 +29,7 @@ import {
   openMediaFileFolder,
   playMediaExternally,
   checkDownloaderEngineStatus,
+  installDownloaderEngine,
   MediaMetadataResponse,
   MediaFormatOption,
   DownloadProgressPayload,
@@ -49,6 +50,7 @@ export default function Downloader() {
   const [probeError, setProbeError] = useState<string | null>(null);
 
   const [engineStatus, setEngineStatus] = useState<EngineStatus | null>(null);
+  const [isInstallingEngine, setIsInstallingEngine] = useState(false);
   const [activeDownload, setActiveDownload] = useState<DownloadProgressPayload | null>(null);
   const [activeDownloadTitle, setActiveDownloadTitle] = useState("");
   const [library, setLibrary] = useState<DownloadRecord[]>([]);
@@ -185,6 +187,7 @@ export default function Downloader() {
       // Clear probe card to focus on download progress
       const currentProbe = probeResult;
       const formatId = selectedFormat?.format_id;
+      const formatResolution = selectedFormat?.resolution;
       setProbeResult(null);
 
       startMediaDownload({
@@ -194,6 +197,7 @@ export default function Downloader() {
         thumbnail_url: currentProbe.thumbnail_url,
         duration_seconds: currentProbe.duration_seconds,
         format_id: formatId,
+        resolution: formatResolution,
       }).catch((err) => {
         console.error("Download execution error:", err);
         setActiveDownload(null);
@@ -248,6 +252,33 @@ export default function Downloader() {
     }
   };
 
+  const handleInstallEngine = async () => {
+    if (isInstallingEngine) return;
+    try {
+      setIsInstallingEngine(true);
+      setStatusBanner({
+        text: "Downloading yt-dlp & FFmpeg media engine...",
+        isError: false,
+      });
+      const st = await installDownloaderEngine();
+      setEngineStatus(st);
+      setStatusBanner({
+        text: st.is_available
+          ? "Media engine installed and ready."
+          : "Engine installation incomplete. Check internet connection.",
+        isError: !st.is_available,
+      });
+      setTimeout(() => setStatusBanner(null), 4000);
+    } catch (err) {
+      setStatusBanner({
+        text: `Engine setup failed: ${err instanceof Error ? err.message : String(err)}`,
+        isError: true,
+      });
+    } finally {
+      setIsInstallingEngine(false);
+    }
+  };
+
   const handleOpenFolder = async (filePath: string) => {
     try {
       await openMediaFileFolder(filePath);
@@ -287,16 +318,30 @@ export default function Downloader() {
         <div className="flex items-center gap-2 rounded-xl border border-border bg-surface px-3 py-1.5 shadow-xs shrink-0 text-xs">
           <span
             className={`h-2 w-2 rounded-full ${
-              engineStatus?.is_available ? "bg-emerald-500 animate-pulse" : "bg-amber-500"
+              engineStatus?.is_available
+                ? "bg-emerald-500 animate-pulse"
+                : engineStatus === null
+                  ? "bg-amber-500"
+                  : "bg-red-500"
             }`}
           />
           <span className="font-medium text-text">
-            {engineStatus?.is_available ? (
+            {engineStatus === null ? (
+              <span className="text-amber-400">Checking Engine...</span>
+            ) : engineStatus.is_available ? (
               <span className="font-mono text-emerald-400">
-                Engine Active ({engineStatus.version ? `v${engineStatus.version}` : "yt-dlp"})
+                Engine Active (
+                {engineStatus.version ? `v${engineStatus.version}` : "yt-dlp"}
+                {engineStatus.ffmpeg_available ? " • FFmpeg" : ""})
               </span>
             ) : (
-              <span className="text-amber-400">Engine Initializing...</span>
+              <button
+                onClick={handleInstallEngine}
+                disabled={isInstallingEngine}
+                className="font-semibold text-amber-400 hover:text-amber-300 underline disabled:opacity-60"
+              >
+                {isInstallingEngine ? "Installing Engine..." : "Engine Missing — Click to Install"}
+              </button>
             )}
           </span>
         </div>
@@ -412,6 +457,7 @@ export default function Downloader() {
                 <img
                   src={probeResult.thumbnail_url}
                   alt={probeResult.title}
+                  referrerPolicy="no-referrer"
                   className="h-full w-full object-cover"
                 />
               ) : (
@@ -625,6 +671,7 @@ export default function Downloader() {
                       <img
                         src={record.thumbnail_url}
                         alt={record.title}
+                        referrerPolicy="no-referrer"
                         className="h-full w-full object-cover"
                       />
                     ) : record.format === "m4a" || record.format === "mp3" ? (

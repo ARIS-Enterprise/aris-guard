@@ -263,8 +263,13 @@ pub fn check_downloader_engine_status() -> Result<EngineStatus, AppError> {
 }
 
 #[tauri::command]
-pub fn probe_media_url(url: String) -> Result<MediaMetadataResponse, AppError> {
-    downloader::probe_media_url(&url)
+pub async fn install_downloader_engine() -> Result<EngineStatus, AppError> {
+    downloader::install_downloader_engine().await
+}
+
+#[tauri::command]
+pub async fn probe_media_url(url: String) -> Result<MediaMetadataResponse, AppError> {
+    downloader::probe_media_url(&url).await
 }
 
 #[tauri::command]

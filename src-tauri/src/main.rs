@@ -191,6 +191,7 @@ fn main() {
             commands::delete_quarantined_item,
             commands::run_batch_scan,
             commands::check_downloader_engine_status,
+            commands::install_downloader_engine,
             commands::probe_media_url,
             commands::start_media_download,
             commands::cancel_media_download,

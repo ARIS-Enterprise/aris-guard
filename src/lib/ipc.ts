@@ -480,10 +480,16 @@ export interface EngineStatus {
   is_available: boolean;
   engine_path?: string;
   version?: string;
+  ffmpeg_available?: boolean;
+  js_runtime_available?: boolean;
 }
 
 export async function checkDownloaderEngineStatus(): Promise<EngineStatus> {
   return await invoke<EngineStatus>("check_downloader_engine_status");
+}
+
+export async function installDownloaderEngine(): Promise<EngineStatus> {
+  return await invoke<EngineStatus>("install_downloader_engine");
 }
 
 export async function probeMediaUrl(
@@ -499,6 +505,7 @@ export interface StartDownloadRequest {
   thumbnail_url?: string;
   duration_seconds: number;
   format_id?: string;
+  resolution?: string;
   target_dir?: string;
 }
 

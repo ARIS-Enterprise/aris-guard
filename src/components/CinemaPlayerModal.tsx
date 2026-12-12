@@ -337,6 +337,7 @@ export default function CinemaPlayerModal({
                       <img
                         src={record.thumbnail_url}
                         alt={record.title}
+                        referrerPolicy="no-referrer"
                         className="h-full w-full object-cover"
                       />
                     ) : (

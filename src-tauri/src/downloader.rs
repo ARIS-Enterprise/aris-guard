@@ -68,6 +68,7 @@ pub struct StartDownloadRequest {
     pub thumbnail_url: Option<String>,
     pub duration_seconds: u64,
     pub format_id: Option<String>,
+    pub resolution: Option<String>,
     pub target_dir: Option<String>,
 }
 
@@ -94,6 +95,8 @@ pub struct EngineStatus {
     pub is_available: bool,
     pub engine_path: Option<String>,
     pub version: Option<String>,
+    pub ffmpeg_available: bool,
+    pub js_runtime_available: bool,
 }
 
 pub fn format_duration(seconds: u64) -> String {
@@ -121,6 +124,10 @@ pub fn format_bytes(bytes: u64) -> String {
     } else {
         format!("{bytes} B")
     }
+}
+
+fn aris_bin_dir() -> Option<PathBuf> {
+    dirs::data_local_dir().map(|p| p.join("ARIS Guard").join("bin"))
 }
 
 pub fn find_ytdlp_binary() -> Result<PathBuf, AppError> {
@@ -171,7 +178,8 @@ pub fn find_ytdlp_binary() -> Result<PathBuf, AppError> {
     }
 
     Err(AppError::Internal(
-        "yt-dlp engine not found. Please ensure yt-dlp is installed or placed in PATH.".to_string(),
+        "yt-dlp engine not found. Click 'Install Engine' in Downloader to set it up automatically."
+            .to_string(),
     ))
 }
 
@@ -209,7 +217,80 @@ pub fn find_ffmpeg_binary() -> Option<PathBuf> {
     None
 }
 
+/// Locates a JavaScript runtime (`deno` or `node`) required by yt-dlp for modern YouTube extraction.
+pub fn find_js_runtime() -> Option<(&'static str, PathBuf)> {
+    // 1. Check Deno in user profile or PATH
+    if let Some(home) = dirs::home_dir() {
+        let deno_bin = home.join(".deno").join("bin").join("deno.exe");
+        if deno_bin.is_file() {
+            return Some(("deno", deno_bin));
+        }
+    }
+
+    let mut deno_cmd = std::process::Command::new("deno");
+    deno_cmd.arg("--version");
+    #[cfg(windows)]
+    deno_cmd.creation_flags(CREATE_NO_WINDOW);
+    if let Ok(out) = deno_cmd.output() {
+        if out.status.success() {
+            return Some(("deno", PathBuf::from("deno")));
+        }
+    }
+
+    // 2. Check Node.js in %LOCALAPPDATA%\Programs\node-* or Program Files
+    if let Some(local_data) = dirs::data_local_dir() {
+        let programs = local_data.join("Programs");
+        if let Ok(entries) = std::fs::read_dir(&programs) {
+            let mut node_dirs: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_dir()
+                        && p.file_name()
+                            .and_then(|n| n.to_str())
+                            .map(|s| s.to_ascii_lowercase().starts_with("node"))
+                            .unwrap_or(false)
+                })
+                .collect();
+            node_dirs.sort();
+            if let Some(dir) = node_dirs.pop() {
+                let candidate = dir.join("node.exe");
+                if candidate.is_file() {
+                    return Some(("node", candidate));
+                }
+            }
+        }
+    }
+
+    let pf_node = PathBuf::from(r"C:\Program Files\nodejs\node.exe");
+    if pf_node.is_file() {
+        return Some(("node", pf_node));
+    }
+
+    let mut node_cmd = std::process::Command::new("node");
+    node_cmd.arg("--version");
+    #[cfg(windows)]
+    node_cmd.creation_flags(CREATE_NO_WINDOW);
+    if let Ok(out) = node_cmd.output() {
+        if out.status.success() {
+            return Some(("node", PathBuf::from("node")));
+        }
+    }
+
+    None
+}
+
+fn apply_runtime_flags(cmd: &mut tokio::process::Command) {
+    if let Some((kind, path)) = find_js_runtime() {
+        let spec = format!("{kind}:{}", path.to_string_lossy());
+        cmd.args(["--js-runtimes", &spec]);
+    }
+}
+
 pub fn check_downloader_engine_status() -> EngineStatus {
+    let ffmpeg_available = find_ffmpeg_binary().is_some();
+    let js_runtime_available = find_js_runtime().is_some();
+
     match find_ytdlp_binary() {
         Ok(bin_path) => {
             let mut cmd = std::process::Command::new(&bin_path);
@@ -221,65 +302,205 @@ pub fn check_downloader_engine_status() -> EngineStatus {
                 .output()
                 .ok()
                 .and_then(|out| String::from_utf8(out.stdout).ok())
-                .map(|s| s.trim().to_string());
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
 
             EngineStatus {
                 is_available: true,
                 engine_path: Some(bin_path.to_string_lossy().to_string()),
                 version,
+                ffmpeg_available,
+                js_runtime_available,
             }
         }
         Err(_) => EngineStatus {
             is_available: false,
             engine_path: None,
             version: None,
+            ffmpeg_available,
+            js_runtime_available,
         },
     }
 }
 
-pub fn probe_media_url(url: &str) -> Result<MediaMetadataResponse, AppError> {
+/// Downloads and installs `yt-dlp.exe` (and `ffmpeg.exe` if missing) into `%LOCALAPPDATA%\ARIS Guard\bin`.
+pub async fn install_downloader_engine() -> Result<EngineStatus, AppError> {
+    let bin_dir = aris_bin_dir().ok_or_else(|| {
+        AppError::Internal("Could not resolve local application data directory".to_string())
+    })?;
+    std::fs::create_dir_all(&bin_dir)?;
+
+    if find_ytdlp_binary().is_err() {
+        let ytdlp_dest = bin_dir.join("yt-dlp.exe");
+        let dest_str = ytdlp_dest.to_string_lossy().to_string();
+
+        let mut cmd = tokio::process::Command::new("curl.exe");
+        cmd.args([
+            "-fL",
+            "--retry",
+            "3",
+            "--connect-timeout",
+            "20",
+            "-o",
+            &dest_str,
+            "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe",
+        ]);
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let out = cmd
+            .output()
+            .await
+            .map_err(|e| AppError::Internal(format!("Failed to download yt-dlp: {e}")))?;
+
+        if !out.status.success() || !ytdlp_dest.is_file() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(AppError::Internal(format!(
+                "Failed to install yt-dlp.exe: {}",
+                err.trim()
+            )));
+        }
+    }
+
+    if find_ffmpeg_binary().is_none() {
+        let zip_path = std::env::temp_dir().join("aris_ffmpeg_essentials.zip");
+        let extract_dir = std::env::temp_dir().join("aris_ffmpeg_extract");
+        let zip_str = zip_path.to_string_lossy().to_string();
+        let bin_str = bin_dir.to_string_lossy().to_string();
+        let extract_str = extract_dir.to_string_lossy().to_string();
+
+        let mut dl_cmd = tokio::process::Command::new("curl.exe");
+        dl_cmd.args([
+            "-fL",
+            "--retry",
+            "2",
+            "--connect-timeout",
+            "20",
+            "-o",
+            &zip_str,
+            "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
+        ]);
+        #[cfg(windows)]
+        dl_cmd.creation_flags(CREATE_NO_WINDOW);
+
+        if let Ok(dl_out) = dl_cmd.output().await {
+            if dl_out.status.success() && zip_path.is_file() {
+                let ps_script = format!(
+                    "Expand-Archive -Path '{}' -DestinationPath '{}' -Force; \
+                     $ff = Get-ChildItem -Path '{}' -Recurse -Filter 'ffmpeg.exe' | Select-Object -First 1; \
+                     $fp = Get-ChildItem -Path '{}' -Recurse -Filter 'ffprobe.exe' | Select-Object -First 1; \
+                     if ($ff) {{ Copy-Item $ff.FullName (Join-Path '{}' 'ffmpeg.exe') -Force }}; \
+                     if ($fp) {{ Copy-Item $fp.FullName (Join-Path '{}' 'ffprobe.exe') -Force }}; \
+                     Remove-Item '{}','{}' -Recurse -Force -ErrorAction SilentlyContinue",
+                    zip_str.replace('\'', "''"),
+                    extract_str.replace('\'', "''"),
+                    extract_str.replace('\'', "''"),
+                    extract_str.replace('\'', "''"),
+                    bin_str.replace('\'', "''"),
+                    bin_str.replace('\'', "''"),
+                    zip_str.replace('\'', "''"),
+                    extract_str.replace('\'', "''"),
+                );
+
+                let mut ps_cmd = tokio::process::Command::new("powershell");
+                ps_cmd.args(["-NoProfile", "-NonInteractive", "-Command", &ps_script]);
+                #[cfg(windows)]
+                ps_cmd.creation_flags(CREATE_NO_WINDOW);
+                let _ = ps_cmd.output().await;
+            }
+        }
+    }
+
+    Ok(check_downloader_engine_status())
+}
+
+fn parse_duration_seconds(v: &serde_json::Value) -> u64 {
+    v["duration"]
+        .as_f64()
+        .map(|d| d.max(0.0).round() as u64)
+        .or_else(|| v["duration"].as_u64())
+        .unwrap_or(0)
+}
+
+pub async fn probe_media_url(url: &str) -> Result<MediaMetadataResponse, AppError> {
     let clean_url = url.trim();
     if clean_url.is_empty() {
         return Err(AppError::Validation("URL cannot be empty".to_string()));
     }
+    if !clean_url.starts_with("http://") && !clean_url.starts_with("https://") {
+        return Err(AppError::Validation(
+            "Please enter a valid http:// or https:// media URL".to_string(),
+        ));
+    }
 
     let bin_path = find_ytdlp_binary()?;
-    let mut cmd = std::process::Command::new(&bin_path);
-    cmd.args(["--dump-json", "--no-playlist", "--no-warnings", clean_url]);
+    let mut cmd = tokio::process::Command::new(&bin_path);
+    cmd.args([
+        "--dump-json",
+        "--no-playlist",
+        "--no-warnings",
+        "--ignore-config",
+        "--socket-timeout",
+        "20",
+    ]);
+    apply_runtime_flags(&mut cmd);
+    if let Some(ffmpeg_path) = find_ffmpeg_binary() {
+        cmd.args(["--ffmpeg-location", &ffmpeg_path.to_string_lossy()]);
+    }
+    cmd.arg(clean_url);
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
     let output = cmd
         .output()
+        .await
         .map_err(|e| AppError::Internal(format!("Failed to execute downloader probe: {e}")))?;
 
     if !output.status.success() {
         let err_msg = String::from_utf8_lossy(&output.stderr);
+        let clean_err = err_msg
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("Unknown error from yt-dlp")
+            .trim();
         return Err(AppError::Internal(format!(
-            "Failed to probe URL: {}",
-            err_msg.trim()
+            "Failed to probe URL: {clean_err}"
         )));
     }
 
-    let json_str = String::from_utf8_lossy(&output.stdout);
-    let v: serde_json::Value = serde_json::from_str(&json_str)
+    let stdout_str = String::from_utf8_lossy(&output.stdout);
+    let json_line = stdout_str
+        .lines()
+        .find(|line| line.trim_start().starts_with('{'))
+        .unwrap_or(stdout_str.trim());
+
+    let v: serde_json::Value = serde_json::from_str(json_line)
         .map_err(|e| AppError::Internal(format!("Failed to parse media metadata: {e}")))?;
 
     let title = v["title"].as_str().unwrap_or("Untitled Video").to_string();
     let thumbnail_url = v["thumbnail"].as_str().map(|s| s.to_string());
-    let duration_seconds = v["duration"].as_u64().unwrap_or(0);
+    let duration_seconds = parse_duration_seconds(&v);
     let duration_formatted = format_duration(duration_seconds);
     let author = v["uploader"]
         .as_str()
         .or_else(|| v["channel"].as_str())
         .or_else(|| v["creator"].as_str())
+        .or_else(|| v["uploader_id"].as_str())
         .unwrap_or("Unknown Author")
         .to_string();
-    let extractor = v["extractor"].as_str().unwrap_or("generic").to_string();
+    let extractor = v["extractor_key"]
+        .as_str()
+        .or_else(|| v["extractor"].as_str())
+        .unwrap_or("generic")
+        .to_string();
 
     let mut formats = Vec::new();
 
-    // Check available formats
+    // Inspect available formats using min(width, height) so vertical 1080x1920 videos
+    // (TikTok, Instagram Reels, YouTube Shorts) are accurately classified as 1080p!
     if let Some(arr) = v["formats"].as_array() {
         let mut has_1080 = false;
         let mut has_720 = false;
@@ -287,23 +508,34 @@ pub fn probe_media_url(url: &str) -> Result<MediaMetadataResponse, AppError> {
         let mut has_360 = false;
 
         for f in arr {
+            let vcodec = f["vcodec"].as_str().unwrap_or("none");
+            if vcodec == "none" {
+                continue;
+            }
+            let width = f["width"].as_u64().unwrap_or(0);
             let height = f["height"].as_u64().unwrap_or(0);
-            if height >= 1080 {
+            let res_dim = if width > 0 && height > 0 {
+                width.min(height)
+            } else {
+                height.max(width)
+            };
+
+            if res_dim >= 1080 {
                 has_1080 = true;
-            } else if height >= 720 {
+            } else if res_dim >= 720 {
                 has_720 = true;
-            } else if height >= 480 {
+            } else if res_dim >= 480 {
                 has_480 = true;
-            } else if height >= 360 {
+            } else if res_dim >= 240 {
                 has_360 = true;
             }
         }
 
         if has_1080 {
             formats.push(MediaFormatOption {
-                format_id: "bestvideo[vcodec^=avc][height<=1080]+bestaudio[acodec^=mp4a]/bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080][ext=mp4]/best[height<=1080]/best".to_string(),
+                format_id: "aris:1080".to_string(),
                 label: "1080p Full HD (Video + Audio)".to_string(),
-                resolution: "1920x1080".to_string(),
+                resolution: "1080p".to_string(),
                 ext: "mp4".to_string(),
                 filesize_approx: None,
                 filesize_formatted: "Standard HD".to_string(),
@@ -314,9 +546,9 @@ pub fn probe_media_url(url: &str) -> Result<MediaMetadataResponse, AppError> {
 
         if has_720 || (!has_1080 && !has_480 && !has_360) {
             formats.push(MediaFormatOption {
-                format_id: "bestvideo[vcodec^=avc][height<=720]+bestaudio[acodec^=mp4a]/bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio/best[height<=720][ext=mp4]/best[height<=720]/best".to_string(),
+                format_id: "aris:720".to_string(),
                 label: "720p HD (Video + Audio)".to_string(),
-                resolution: "1280x720".to_string(),
+                resolution: "720p".to_string(),
                 ext: "mp4".to_string(),
                 filesize_approx: None,
                 filesize_formatted: "Fast Download".to_string(),
@@ -327,9 +559,9 @@ pub fn probe_media_url(url: &str) -> Result<MediaMetadataResponse, AppError> {
 
         if has_480 {
             formats.push(MediaFormatOption {
-                format_id: "bestvideo[vcodec^=avc][height<=480]+bestaudio[acodec^=mp4a]/bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=480]+bestaudio/best[height<=480][ext=mp4]/best[height<=480]/best".to_string(),
+                format_id: "aris:480".to_string(),
                 label: "480p SD (Video + Audio)".to_string(),
-                resolution: "854x480".to_string(),
+                resolution: "480p".to_string(),
                 ext: "mp4".to_string(),
                 filesize_approx: None,
                 filesize_formatted: "Compact Size".to_string(),
@@ -340,9 +572,9 @@ pub fn probe_media_url(url: &str) -> Result<MediaMetadataResponse, AppError> {
 
         if has_360 {
             formats.push(MediaFormatOption {
-                format_id: "bestvideo[vcodec^=avc][height<=360]+bestaudio[acodec^=mp4a]/bestvideo[height<=360][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=360]+bestaudio/best[height<=360][ext=mp4]/best[height<=360]/best".to_string(),
+                format_id: "aris:360".to_string(),
                 label: "360p Mobile (Video + Audio)".to_string(),
-                resolution: "640x360".to_string(),
+                resolution: "360p".to_string(),
                 ext: "mp4".to_string(),
                 filesize_approx: None,
                 filesize_formatted: "Smallest Size".to_string(),
@@ -351,12 +583,9 @@ pub fn probe_media_url(url: &str) -> Result<MediaMetadataResponse, AppError> {
             });
         }
 
-        // Always offer Audio Only (MP3 / M4A)
         formats.push(MediaFormatOption {
-            format_id:
-                "bestaudio[acodec^=mp4a]/bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio/best"
-                    .to_string(),
-            label: "Audio Only (M4A/MP3)".to_string(),
+            format_id: "aris:audio".to_string(),
+            label: "Audio Only (M4A)".to_string(),
             resolution: "Audio".to_string(),
             ext: "m4a".to_string(),
             filesize_approx: None,
@@ -365,12 +594,11 @@ pub fn probe_media_url(url: &str) -> Result<MediaMetadataResponse, AppError> {
             is_video_only: false,
         });
 
-        // Always offer Video Only (Silent / No Audio)
         if has_1080 {
             formats.push(MediaFormatOption {
-                format_id: "bestvideo[vcodec^=avc][height<=1080]/bestvideo[height<=1080][ext=mp4]/bestvideo[height<=1080]".to_string(),
+                format_id: "aris:video_1080".to_string(),
                 label: "1080p Video Only (Silent)".to_string(),
-                resolution: "1920x1080".to_string(),
+                resolution: "1080p".to_string(),
                 ext: "mp4".to_string(),
                 filesize_approx: None,
                 filesize_formatted: "Video without Audio".to_string(),
@@ -379,9 +607,9 @@ pub fn probe_media_url(url: &str) -> Result<MediaMetadataResponse, AppError> {
             });
         } else if has_720 {
             formats.push(MediaFormatOption {
-                format_id: "bestvideo[vcodec^=avc][height<=720]/bestvideo[height<=720][ext=mp4]/bestvideo[height<=720]".to_string(),
+                format_id: "aris:video_720".to_string(),
                 label: "720p Video Only (Silent)".to_string(),
-                resolution: "1280x720".to_string(),
+                resolution: "720p".to_string(),
                 ext: "mp4".to_string(),
                 filesize_approx: None,
                 filesize_formatted: "Video without Audio".to_string(),
@@ -393,10 +621,9 @@ pub fn probe_media_url(url: &str) -> Result<MediaMetadataResponse, AppError> {
 
     if formats.is_empty() {
         formats.push(MediaFormatOption {
-            format_id: "bestvideo[vcodec^=avc]+bestaudio[acodec^=mp4a]/best[ext=mp4]/best"
-                .to_string(),
+            format_id: "aris:best".to_string(),
             label: "Best Quality (Video + Audio)".to_string(),
-            resolution: "Best Available".to_string(),
+            resolution: "HD".to_string(),
             ext: "mp4".to_string(),
             filesize_approx: None,
             filesize_formatted: "Optimal Quality".to_string(),
@@ -415,6 +642,96 @@ pub fn probe_media_url(url: &str) -> Result<MediaMetadataResponse, AppError> {
         extractor,
         formats,
     })
+}
+
+/// Maps `aris:*` format selections into universal `yt-dlp` `-f`, `-S`, and audio extraction flags
+/// that work reliably across YouTube, TikTok, Instagram, Facebook, X/Twitter, and vertical video.
+fn resolve_format_args(format_spec: &str, has_ffmpeg: bool) -> Vec<String> {
+    let mut args = Vec::new();
+    match format_spec {
+        "aris:1080" => {
+            if has_ffmpeg {
+                args.extend(["-f".into(), "bv*+ba/b".into()]);
+                args.extend([
+                    "-S".into(),
+                    "res:1080,vcodec:h264,acodec:m4a,ext:mp4:m4a".into(),
+                ]);
+            } else {
+                args.extend(["-f".into(), "b[ext=mp4]/b".into()]);
+                args.extend(["-S".into(), "res:1080,ext:mp4".into()]);
+            }
+        }
+        "aris:720" => {
+            if has_ffmpeg {
+                args.extend(["-f".into(), "bv*+ba/b".into()]);
+                args.extend([
+                    "-S".into(),
+                    "res:720,vcodec:h264,acodec:m4a,ext:mp4:m4a".into(),
+                ]);
+            } else {
+                args.extend(["-f".into(), "b[ext=mp4]/b".into()]);
+                args.extend(["-S".into(), "res:720,ext:mp4".into()]);
+            }
+        }
+        "aris:480" => {
+            if has_ffmpeg {
+                args.extend(["-f".into(), "bv*+ba/b".into()]);
+                args.extend([
+                    "-S".into(),
+                    "res:480,vcodec:h264,acodec:m4a,ext:mp4:m4a".into(),
+                ]);
+            } else {
+                args.extend(["-f".into(), "b[ext=mp4]/b".into()]);
+                args.extend(["-S".into(), "res:480,ext:mp4".into()]);
+            }
+        }
+        "aris:360" => {
+            if has_ffmpeg {
+                args.extend(["-f".into(), "bv*+ba/b".into()]);
+                args.extend([
+                    "-S".into(),
+                    "res:360,vcodec:h264,acodec:m4a,ext:mp4:m4a".into(),
+                ]);
+            } else {
+                args.extend(["-f".into(), "b[ext=mp4]/b".into()]);
+                args.extend(["-S".into(), "res:360,ext:mp4".into()]);
+            }
+        }
+        "aris:audio" => {
+            args.extend(["-f".into(), "ba/b".into()]);
+            if has_ffmpeg {
+                args.extend([
+                    "-x".into(),
+                    "--audio-format".into(),
+                    "m4a".into(),
+                    "--audio-quality".into(),
+                    "0".into(),
+                ]);
+            } else {
+                args.extend(["-S".into(), "acodec:m4a,ext:m4a".into()]);
+            }
+        }
+        "aris:video_1080" => {
+            args.extend(["-f".into(), "bv*/b".into()]);
+            args.extend(["-S".into(), "res:1080,vcodec:h264,ext:mp4".into()]);
+        }
+        "aris:video_720" => {
+            args.extend(["-f".into(), "bv*/b".into()]);
+            args.extend(["-S".into(), "res:720,vcodec:h264,ext:mp4".into()]);
+        }
+        "aris:best" => {
+            if has_ffmpeg {
+                args.extend(["-f".into(), "bv*+ba/b".into()]);
+                args.extend(["-S".into(), "vcodec:h264,acodec:m4a,ext:mp4:m4a".into()]);
+            } else {
+                args.extend(["-f".into(), "b[ext=mp4]/b".into()]);
+            }
+        }
+        raw => {
+            args.extend(["-f".into(), raw.to_string()]);
+        }
+    }
+    args
 }
 
 pub fn get_default_download_directory() -> PathBuf {
@@ -454,26 +771,32 @@ pub async fn start_media_download(
         out_dir.to_string_lossy().replace('\\', "/")
     );
 
-    let chosen_format = req.format_id.unwrap_or_else(|| {
-        "bestvideo[vcodec^=avc]+bestaudio[acodec^=mp4a]/best[ext=mp4]/best".to_string()
-    });
+    let chosen_format = req.format_id.unwrap_or_else(|| "aris:best".to_string());
+    let is_audio_only = chosen_format == "aris:audio";
+    let ffmpeg_opt = find_ffmpeg_binary();
+    let format_args = resolve_format_args(&chosen_format, ffmpeg_opt.is_some());
 
     let mut cmd = tokio::process::Command::new(&bin_path);
     cmd.args([
         "--no-playlist",
+        "--ignore-config",
         "--newline",
         "--windows-filenames",
+        "--socket-timeout",
+        "20",
         "--progress-template",
-        "download:%(progress._percent_str)s;%(progress._speed_str)s;%(progress._eta_str)s;%(progress.downloaded_bytes)s;%(progress.total_bytes)s",
-        "-f",
-        &chosen_format,
+        "download:%(progress._percent_str)s;%(progress._speed_str)s;%(progress._eta_str)s;%(progress.downloaded_bytes)s;%(progress.total_bytes,progress.total_bytes_estimate)s",
         "-o",
         &out_template,
     ]);
+    cmd.args(&format_args);
+    apply_runtime_flags(&mut cmd);
 
-    if let Some(ffmpeg_path) = find_ffmpeg_binary() {
+    if let Some(ref ffmpeg_path) = ffmpeg_opt {
         cmd.args(["--ffmpeg-location", &ffmpeg_path.to_string_lossy()]);
-        cmd.args(["--merge-output-format", "mp4"]);
+        if !is_audio_only {
+            cmd.args(["--merge-output-format", "mp4"]);
+        }
     }
 
     cmd.arg(clean_url);
@@ -495,10 +818,10 @@ pub async fn start_media_download(
     }
 
     let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
     let win_clone = window.clone();
     let dl_id = download_id.clone();
 
-    // Spawn reader task for stdout
     let progress_handle = tokio::spawn(async move {
         if let Some(stream) = stdout {
             let mut reader = BufReader::new(stream).lines();
@@ -516,12 +839,12 @@ pub async fn start_media_download(
                         let payload = DownloadProgressPayload {
                             id: dl_id.clone(),
                             progress_percent: pct,
-                            speed_str: if speed.is_empty() {
+                            speed_str: if speed.is_empty() || speed == "NA" {
                                 "Calculating...".to_string()
                             } else {
                                 speed.to_string()
                             },
-                            eta_str: if eta.is_empty() {
+                            eta_str: if eta.is_empty() || eta == "NA" {
                                 "--:--".to_string()
                             } else {
                                 eta.to_string()
@@ -532,16 +855,45 @@ pub async fn start_media_download(
                             total_formatted: if total > 0 {
                                 format_bytes(total)
                             } else {
-                                "Unknown".to_string()
+                                "Estimating...".to_string()
                             },
                             status: "downloading".to_string(),
                         };
 
                         let _ = win_clone.emit("downloader://progress", &payload);
                     }
+                } else if line.contains("[Merger]")
+                    || line.contains("[ExtractAudio]")
+                    || line.contains("[Fixup")
+                {
+                    let payload = DownloadProgressPayload {
+                        id: dl_id.clone(),
+                        progress_percent: 99.5,
+                        speed_str: "Merging & Finalizing...".to_string(),
+                        eta_str: "00:01".to_string(),
+                        downloaded_bytes: 0,
+                        total_bytes: 0,
+                        downloaded_formatted: "Finalizing".to_string(),
+                        total_formatted: "Processing".to_string(),
+                        status: "merging".to_string(),
+                    };
+                    let _ = win_clone.emit("downloader://progress", &payload);
                 }
             }
         }
+    });
+
+    let stderr_handle = tokio::spawn(async move {
+        let mut lines = Vec::new();
+        if let Some(stream) = stderr {
+            let mut reader = BufReader::new(stream).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                if !line.trim().is_empty() {
+                    lines.push(line);
+                }
+            }
+        }
+        lines
     });
 
     let status = child
@@ -550,6 +902,7 @@ pub async fn start_media_download(
         .map_err(|e| AppError::Internal(format!("Error awaiting download process: {e}")))?;
 
     let _ = progress_handle.await;
+    let stderr_lines = stderr_handle.await.unwrap_or_default();
 
     // Remove from active downloads
     if let Ok(mut map) = active_downloads().lock() {
@@ -557,14 +910,22 @@ pub async fn start_media_download(
     }
 
     if !status.success() {
+        let reason = stderr_lines
+            .iter()
+            .rev()
+            .find(|l| l.contains("ERROR:"))
+            .or_else(|| stderr_lines.last())
+            .cloned()
+            .unwrap_or_else(|| "Download failed or was interrupted".to_string());
+
         let _ = window.emit(
             "downloader://error",
             serde_json::json!({
                 "id": download_id,
-                "error": "Download failed or was interrupted"
+                "error": reason
             }),
         );
-        return Err(AppError::Internal("Download exited with error".to_string()));
+        return Err(AppError::Internal(reason));
     }
 
     // Locate finished candidates in target directory containing the token
@@ -619,8 +980,7 @@ pub async fn start_media_download(
             || name.contains(".f3")
             || name.contains(".f4");
 
-        if is_stream_fragment {
-            // Safety net: check if both video and audio fragments exist and mux them
+        if is_stream_fragment && !is_audio_only {
             let v_frag = candidate_files.iter().find(|p| {
                 let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
                 n.ends_with(".mp4") || n.ends_with(".webm")
@@ -701,10 +1061,18 @@ pub async fn start_media_download(
     let ext = file_path
         .extension()
         .and_then(|e| e.to_str())
-        .unwrap_or("mp4")
+        .unwrap_or(if is_audio_only { "m4a" } else { "mp4" })
         .to_string();
 
-    // Sentinel Security Scan on downloaded file!
+    let resolved_resolution = req.resolution.unwrap_or_else(|| {
+        if is_audio_only {
+            "Audio".to_string()
+        } else {
+            "HD".to_string()
+        }
+    });
+
+    // Sentinel Security Scan on downloaded file
     let path_str = file_path.to_string_lossy().to_string();
     let scan_result = scanner::scan_file_path(&path_str, &db);
     let security_verdict = match scan_result {
@@ -728,7 +1096,7 @@ pub async fn start_media_download(
         file_path: path_str,
         file_size,
         file_size_formatted,
-        resolution: "HD".to_string(),
+        resolution: resolved_resolution,
         format: ext,
         status: "completed".to_string(),
         downloaded_at: chrono::Utc::now().to_rfc3339(),
@@ -930,6 +1298,26 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_float_duration() {
+        let v = serde_json::json!({ "duration": 14.72 });
+        assert_eq!(parse_duration_seconds(&v), 15);
+    }
+
+    #[test]
+    fn test_resolve_format_args() {
+        let with_ff = resolve_format_args("aris:1080", true);
+        assert!(with_ff.contains(&"bv*+ba/b".to_string()));
+        assert!(with_ff.iter().any(|s| s.contains("res:1080")));
+
+        let audio = resolve_format_args("aris:audio", true);
+        assert!(audio.contains(&"-x".to_string()));
+        assert!(audio.contains(&"m4a".to_string()));
+
+        let no_ff = resolve_format_args("aris:720", false);
+        assert!(no_ff.contains(&"b[ext=mp4]/b".to_string()));
+    }
+
+    #[test]
     fn test_format_bytes() {
         assert_eq!(format_bytes(500), "500 B");
         assert_eq!(format_bytes(1024), "1.0 KB");
@@ -940,7 +1328,6 @@ mod tests {
     #[test]
     fn test_downloader_engine_check() {
         let status = check_downloader_engine_status();
-        // Verify invariants regardless of whether yt-dlp is installed on the host/CI runner
         if status.is_available {
             assert!(status.engine_path.is_some());
         } else {
