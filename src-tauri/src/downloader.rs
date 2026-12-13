@@ -742,6 +742,73 @@ pub fn get_default_download_directory() -> PathBuf {
     }
 }
 
+/// Parses a single `yt-dlp` stdout line into a progress payload for the UI.
+fn parse_progress_line(dl_id: &str, line: &str) -> Option<DownloadProgressPayload> {
+    if let Some(rest) = line.strip_prefix("ARIS_DL:") {
+        let parts: Vec<&str> = rest.split(';').collect();
+        if parts.len() < 5 {
+            return None;
+        }
+        let downloaded = parts[3].trim().parse::<u64>().unwrap_or(0);
+        let total = parts[4].trim().parse::<u64>().unwrap_or(0);
+        let pct_clean = parts[0]
+            .trim()
+            .trim_start_matches('~')
+            .trim()
+            .trim_end_matches('%')
+            .trim();
+        let pct = pct_clean.parse::<f32>().unwrap_or_else(|_| {
+            if total > 0 {
+                ((downloaded as f64 / total as f64) * 100.0).min(100.0) as f32
+            } else {
+                0.0
+            }
+        });
+        let speed = parts[1].trim();
+        let eta = parts[2].trim();
+
+        return Some(DownloadProgressPayload {
+            id: dl_id.to_string(),
+            progress_percent: pct,
+            speed_str: if speed.is_empty() || speed == "NA" || speed == "Unknown B/s" {
+                "Calculating...".to_string()
+            } else {
+                speed.to_string()
+            },
+            eta_str: if eta.is_empty() || eta == "NA" || eta == "Unknown" {
+                "--:--".to_string()
+            } else {
+                eta.to_string()
+            },
+            downloaded_bytes: downloaded,
+            total_bytes: total,
+            downloaded_formatted: format_bytes(downloaded),
+            total_formatted: if total > 0 {
+                format_bytes(total)
+            } else {
+                "Estimating...".to_string()
+            },
+            status: "downloading".to_string(),
+        });
+    }
+
+    if line.contains("[Merger]") || line.contains("[ExtractAudio]") || line.contains("[Fixup") {
+        return Some(DownloadProgressPayload {
+            id: dl_id.to_string(),
+            progress_percent: 99.5,
+            speed_str: "Merging & Finalizing...".to_string(),
+            eta_str: "00:01".to_string(),
+            downloaded_bytes: 0,
+            total_bytes: 0,
+            downloaded_formatted: "Finalizing".to_string(),
+            total_formatted: "Processing".to_string(),
+            status: "merging".to_string(),
+        });
+    }
+
+    None
+}
+
 pub async fn start_media_download(
     window: Window,
     req: StartDownloadRequest,
@@ -781,11 +848,13 @@ pub async fn start_media_download(
         "--no-playlist",
         "--ignore-config",
         "--newline",
+        "--progress",
+        "--no-color",
         "--windows-filenames",
         "--socket-timeout",
         "20",
         "--progress-template",
-        "download:%(progress._percent_str)s;%(progress._speed_str)s;%(progress._eta_str)s;%(progress.downloaded_bytes)s;%(progress.total_bytes,progress.total_bytes_estimate)s",
+        "download:ARIS_DL:%(progress._percent_str)s;%(progress._speed_str)s;%(progress._eta_str)s;%(progress.downloaded_bytes)s;%(progress.total_bytes,progress.total_bytes_estimate)s",
         "-o",
         &out_template,
     ]);
@@ -826,57 +895,7 @@ pub async fn start_media_download(
         if let Some(stream) = stdout {
             let mut reader = BufReader::new(stream).lines();
             while let Ok(Some(line)) = reader.next_line().await {
-                if let Some(rest) = line.strip_prefix("download:") {
-                    let parts: Vec<&str> = rest.split(';').collect();
-                    if parts.len() >= 5 {
-                        let pct_clean = parts[0].trim().trim_end_matches('%');
-                        let pct = pct_clean.parse::<f32>().unwrap_or(0.0);
-                        let speed = parts[1].trim();
-                        let eta = parts[2].trim();
-                        let downloaded = parts[3].trim().parse::<u64>().unwrap_or(0);
-                        let total = parts[4].trim().parse::<u64>().unwrap_or(0);
-
-                        let payload = DownloadProgressPayload {
-                            id: dl_id.clone(),
-                            progress_percent: pct,
-                            speed_str: if speed.is_empty() || speed == "NA" {
-                                "Calculating...".to_string()
-                            } else {
-                                speed.to_string()
-                            },
-                            eta_str: if eta.is_empty() || eta == "NA" {
-                                "--:--".to_string()
-                            } else {
-                                eta.to_string()
-                            },
-                            downloaded_bytes: downloaded,
-                            total_bytes: total,
-                            downloaded_formatted: format_bytes(downloaded),
-                            total_formatted: if total > 0 {
-                                format_bytes(total)
-                            } else {
-                                "Estimating...".to_string()
-                            },
-                            status: "downloading".to_string(),
-                        };
-
-                        let _ = win_clone.emit("downloader://progress", &payload);
-                    }
-                } else if line.contains("[Merger]")
-                    || line.contains("[ExtractAudio]")
-                    || line.contains("[Fixup")
-                {
-                    let payload = DownloadProgressPayload {
-                        id: dl_id.clone(),
-                        progress_percent: 99.5,
-                        speed_str: "Merging & Finalizing...".to_string(),
-                        eta_str: "00:01".to_string(),
-                        downloaded_bytes: 0,
-                        total_bytes: 0,
-                        downloaded_formatted: "Finalizing".to_string(),
-                        total_formatted: "Processing".to_string(),
-                        status: "merging".to_string(),
-                    };
+                if let Some(payload) = parse_progress_line(&dl_id, &line) {
                     let _ = win_clone.emit("downloader://progress", &payload);
                 }
             }
@@ -1323,6 +1342,31 @@ mod tests {
         assert_eq!(format_bytes(1024), "1.0 KB");
         assert_eq!(format_bytes(1024 * 1024 * 5), "5.0 MB");
         assert_eq!(format_bytes(1024 * 1024 * 1024 * 2), "2.0 GB");
+    }
+
+    #[test]
+    fn test_parse_progress_line() {
+        let p = parse_progress_line("dl-1", "ARIS_DL: 41.5%;  10.34MiB/s;00:00;261120;629172")
+            .expect("progress payload");
+        assert_eq!(p.id, "dl-1");
+        assert!((p.progress_percent - 41.5).abs() < 0.01);
+        assert_eq!(p.speed_str, "10.34MiB/s");
+        assert_eq!(p.eta_str, "00:00");
+        assert_eq!(p.downloaded_bytes, 261120);
+        assert_eq!(p.total_bytes, 629172);
+        assert_eq!(p.status, "downloading");
+
+        let est = parse_progress_line("dl-2", "ARIS_DL:~ 12.5%;NA;NA;100;800").unwrap();
+        assert!((est.progress_percent - 12.5).abs() < 0.01);
+        assert_eq!(est.speed_str, "Calculating...");
+        assert_eq!(est.eta_str, "--:--");
+
+        let merge =
+            parse_progress_line("dl-3", "[Merger] Merging formats into \"out.mp4\"").unwrap();
+        assert_eq!(merge.status, "merging");
+        assert!((merge.progress_percent - 99.5).abs() < 0.01);
+
+        assert!(parse_progress_line("dl-4", "[youtube] Extracting URL").is_none());
     }
 
     #[test]
